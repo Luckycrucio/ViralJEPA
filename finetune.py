@@ -4,6 +4,11 @@ encoder's Transformer is frozen for the first 5 epochs (`--freeze-epochs`). Two 
   fullset  train fullset_train, select on fullset_validation, test fullset_test
   anell    train training_data_anell (exact test duplicates removed, 10% stratified validation),
            test test_data_anell: anelloviruses are absent from both fine-tuning and corpus_v3
+plus two out-of-domain tasks from OtherDatasets (balanced, three random train/val/test splits of one pool,
+one folder per split seed: seed_1933, seed_1969, seed_2020; --seed picks the folder):
+  eco      81 bp sequences (ECO_{train,val,test}.txt)
+  enh      200 bp sequences (ENH_{train,val,test}.txt)
+           shorter than the 300 bp window, so they are centred and N-padded to 300 bp
 Model selection uses validation AP. Every evaluation reports plain and reverse-complement
 averaged (RC-TTA) scores, with bootstrap 95% CIs on test."""
 
@@ -17,9 +22,9 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import average_precision_score, confusion_matrix, precision_recall_curve, roc_auc_score
+from sklearn.metrics import average_precision_score, confusion_matrix, matthews_corrcoef, precision_recall_curve, roc_auc_score
 
-from model import ViralJEPAClassifier, ViralJEPAEncoder, augment, autocast, one_hot, parameter_count, read_csv, reverse_complement
+from model import CODE, WINDOW, ViralJEPAClassifier, ViralJEPAEncoder, augment, autocast, one_hot, parameter_count, read_csv, reverse_complement
 
 
 class FocalLoss(nn.Module):
@@ -33,8 +38,27 @@ class FocalLoss(nn.Module):
         return (self.alpha * (1 - torch.exp(-bce)) ** self.gamma * bce).mean()
 
 
+def read_other(path, prefix):
+    """(ids, uint8 codes (n, 300), labels) from an OtherDatasets file: TSV with a sequence/label
+    header. Each sequence is centred in the window and padded with N on both sides, so its reverse
+    complement stays (within one base) in the same positions."""
+    frame = pd.read_csv(path, sep="\t")
+    sequences = []
+    for sequence in frame["sequence"].str.upper():
+        sequence = sequence[:WINDOW]
+        left = (WINDOW - len(sequence)) // 2
+        sequences.append("N" * left + sequence + "N" * (WINDOW - len(sequence) - left))
+    raw = np.frombuffer("".join(sequences).encode(), dtype=np.uint8).reshape(len(sequences), WINDOW)
+    ids = np.array([f"{prefix}_{index}" for index in range(len(frame))])
+    return ids, CODE[raw], frame["label"].to_numpy().astype(int)
+
+
 def load_task(data, task, seed=0):
     """(train, validation, test) splits as (ids, codes, labels) tuples."""
+    if task in ("eco", "enh"):
+        folder = data / "OtherDatasets" / f"seed_{seed}"
+        return tuple(read_other(folder / f"{task.upper()}_{name}.txt", f"{task}_s{seed}_{name}")
+                     for name in ("train", "val", "test"))
     if task == "fullset":
         return tuple(read_csv(data / f"fullset_{name}.csv") for name in ("train", "validation", "test"))
     ids, codes, labels = read_csv(data / "training_data_anell_300_binary.csv")
@@ -94,6 +118,8 @@ def metrics(labels, probabilities, threshold):
         "recall": float(tp / max(1, tp + fn)),
         "f1": float(2 * tp / max(1, 2 * tp + fp + fn)),
         "specificity": float(tn / max(1, tn + fp)),
+        "accuracy": float((tp + tn) / max(1, tp + tn + fp + fn)),
+        "mcc": float(matthews_corrcoef(labels, (probabilities >= threshold).astype(int))),
         "tp": int(tp), "fp": int(fp), "fn": int(fn), "tn": int(tn),
         **bootstrap(labels, probabilities),
     }
@@ -111,7 +137,8 @@ def main():
     generator = torch.Generator().manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    train, validation, test = load_task(Path(args.data_path), args.task)
+    # anell keeps its exp04 validation split (seed 0) for every training seed; eco/enh read split args.seed.
+    train, validation, test = load_task(Path(args.data_path), args.task, args.seed if args.task in ("eco", "enh") else 0)
     train_codes, train_labels = torch.from_numpy(train[1]), torch.from_numpy(train[2]).float()
     validation_codes, test_codes = torch.from_numpy(validation[1]), torch.from_numpy(test[1])
     print(f"{args.task}: train {len(train_labels):,} ({int(train_labels.sum())} viral) | "
@@ -195,12 +222,13 @@ def main():
 
 def parse_args():
     parser = argparse.ArgumentParser(description="exp04 fine-tuning on ViraMiner")
-    parser.add_argument("--task", choices=["fullset", "anell"], required=True)
+    parser.add_argument("--task", choices=["fullset", "anell", "eco", "enh"], required=True)
     parser.add_argument("--init", choices=["jepa", "random"], required=True)
     parser.add_argument("--encoder", help="pretrain/encoder.pt (for --init jepa)")
     parser.add_argument("--data-path", required=True)
     parser.add_argument("--save-dir", required=True)
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0,
+                        help="training seed; for eco/enh also the OtherDatasets split (1933, 1969 or 2020)")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--warmup-epochs", type=int, default=5)

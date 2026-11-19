@@ -230,17 +230,26 @@ exp05 reruns exp04 with the same code, config and seeds, on `corpus_v4`. That is
 - **The unseen-family gain holds.** The anell ensemble reaches AP 0.545, against 0.296 for random init.
 - **Verdict:** decontamination costs nothing and changes no conclusion, so `corpus_v4` should be the default from now on. Full analysis in the addendum section of `ViralJEPA_report/ViralJEPA_report.tex`.
 
+### exp06: exp04 on `corpus_v5`, plus two new fine-tune tasks
+
+exp06 reruns exp04 with the same code, config and seeds, on `corpus_v5` (the v5 BLASTn rule, see [corpus/README.md](../corpus/README.md)). It also adds two new fine-tune experiments, on the `OtherDatasets` benchmarks, each with jepa and random init:
+
+- **`eco`:** 81 bp sequences (`ECO_{train,val,test}.txt`).
+- **`enh`:** 200 bp sequences (`ENH_{train,val,test}.txt`).
+
+Both are balanced binary tasks with three random train/val/test splits of the same pool (`seed_1933`, `seed_1969`, `seed_2020`). For these tasks `--seed` picks the split, so their spread across seeds includes split variance. Sequences are centred and padded with N to the 300 bp window. The fine-tuning recipe is exp04's, unchanged. The job reads the data from `<data-path>/OtherDatasets`.
+
 ## Files
 
 | File | Role |
 |---|---|
 | `model.py` | encoder (with CLS), token predictor, projector MLPs, classifier, data loading and GPU augmentation |
 | `pretrain.py` | JEPA pretraining and probes → `pretrain/` (`config.json`, `history.csv`, `probe_history.csv`, `probe_test.json`, `pretrain_curves.png`, `checkpoint.pt`, `encoder.pt`) |
-| `finetune.py` | `--task fullset\|anell --init jepa\|random --seed N` → `finetune/<task>_<init>_s<seed>/` (`result.json`, `history.csv`, `best_model.pt`, `test_predictions.csv`) |
+| `finetune.py` | `--task fullset\|anell\|eco\|enh --init jepa\|random --seed N` → `finetune/<task>_<init>_s<seed>/` (`result.json`, `history.csv`, `best_model.pt`, `test_predictions.csv`) |
 | `report.py` | `report.md` and `report.png`: all metrics, mean ± std over seeds |
 | `exp02/`, `exp03/`, `exp04/` | configs, probe results, fine-tune results, cluster logs and `report.md` of each run (checkpoints are not tracked) |
 
-`recipe.slurm` (gitignored) runs pretraining, the 12 fine-tunes and the report on one GPU (24 h, 4 CPUs, 32 GB). Every step skips work that is already done, so the job can be resubmitted and resumes.
+`recipe.slurm` (gitignored) runs pretraining, the 12 fine-tunes (24 from exp06 on, with eco/enh) and the report on one GPU (24 h, 4 CPUs, 32 GB). Every step skips work that is already done, so the job can be resubmitted and resumes.
 
 ## Running
 

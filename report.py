@@ -1,4 +1,4 @@
-"""Collect the results of an exp04-style run (exp04, exp05) into report.md (mean ± std over seeds) and report.png."""
+"""Collect the results of an exp04-style run (exp04, exp05, exp06) into report.md (mean ± std over seeds) and report.png."""
 
 import argparse
 import json
@@ -70,10 +70,27 @@ def main():
                 f"{mean_std([m['f1'] for m in rc])} | {mean_std([m['precision'] for m in rc])} | {mean_std([m['recall'] for m in rc])} |"
             )
         lines += ["", "fullset = fullset_test (551 viral / 26,405). anell = test_data_anell (1,348 viral / 27,644), "
-                  "anelloviruses unseen in pretraining and fine-tuning. Threshold = best F1 on validation.", ""]
+                  "anelloviruses unseen in pretraining and fine-tuning. eco / enh = OtherDatasets ECO (81 bp, 461 positive / 927) "
+                  "and ENH (200 bp, 200 / 400), centred and N-padded to 300 bp; their seeds are the three dataset splits "
+                  "(1933, 1969, 2020), so the std includes split variance. Threshold = best F1 on validation.", ""]
 
-        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-        for axis, task in zip(axes, ("fullset", "anell")):
+        other = [r for r in rows if r["task"] in ("eco", "enh")]
+        if other:
+            lines += [
+                "### OtherDatasets (test set, RC-TTA, mean ± std over the three splits)",
+                "",
+                "| task | init | splits | accuracy | MCC | F1 | AUROC | AP |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+            for (task, init), group in pd.DataFrame(other).groupby(["task", "init"]):
+                rc = list(group.sort_values("seed")["test_rc"])
+                lines.append(f"| {task} | {init} | {len(group)} | " + " | ".join(
+                    mean_std([m[key] for m in rc]) for key in ("accuracy", "mcc", "f1", "auroc", "ap")) + " |")
+            lines += ["", "Accuracy, MCC and F1 at the best-F1 threshold on validation.", ""]
+
+        tasks = [t for t in ("fullset", "anell", "eco", "enh") if any(r["task"] == t for r in rows)]
+        fig, axes = plt.subplots(1, len(tasks), figsize=(6 * len(tasks), 4.5), squeeze=False)
+        for axis, task in zip(axes[0], tasks):
             for path in sorted((root / "finetune").glob(f"{task}_*/history.csv")):
                 history = pd.read_csv(path)
                 axis.plot(history["epoch"], history["val_ap_rc"], label=path.parent.name,
