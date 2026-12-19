@@ -11,3 +11,4 @@ __pycache__/
 test_predictions.csv
 corpus_v*/
 pretrain_corpus_*.csv
+*.csv

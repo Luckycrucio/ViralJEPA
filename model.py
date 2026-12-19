@@ -59,11 +59,13 @@ def reverse_complement(codes):
     return torch.where(flipped < 4, 3 - flipped, flipped)
 
 
-def augment(codes):
+def augment(codes, rc=True):
     """exp01 augmentation on a GPU batch: reverse complement with p=0.5, then a shift in [-5, 5]
-    with N padding."""
-    flip = torch.rand(len(codes), device=codes.device) < 0.5
-    codes = torch.where(flip[:, None], reverse_complement(codes), codes)
+    with N padding. `rc=False` drops the reverse complement and keeps only the shift: strand-specific
+    tasks (ECO promoters) must not see reverse-complemented training sequences."""
+    if rc:
+        flip = torch.rand(len(codes), device=codes.device) < 0.5
+        codes = torch.where(flip[:, None], reverse_complement(codes), codes)
     shift = torch.randint(-5, 6, (len(codes), 1), device=codes.device)
     source = torch.arange(WINDOW, device=codes.device)[None] + shift
     valid = (source >= 0) & (source < WINDOW)

@@ -10,7 +10,13 @@ one folder per split seed: seed_1933, seed_1969, seed_2020; --seed picks the fol
   enh      200 bp sequences (ENH_{train,val,test}.txt)
            shorter than the 300 bp window, so they are centred and N-padded to 300 bp
 Model selection uses validation AP. Every evaluation reports plain and reverse-complement
-averaged (RC-TTA) scores, with bootstrap 95% CIs on test."""
+averaged (RC-TTA) scores, with bootstrap 95% CIs on test.
+
+Reverse complement is controlled by --rc (auto|on|off) and applies to both the training
+augmentation and the test-time averaging. `auto`, the default, turns it off on eco: E. coli
+promoters are strand-specific, so a reverse-complemented promoter is not a promoter, and both RC
+as data augmentation and RC-TTA are invalid there. With RC off, "test_rc" repeats "test" and
+result.json records "rc": false."""
 
 import argparse
 import json
@@ -76,17 +82,19 @@ def load_task(data, task, seed=0):
 
 
 @torch.no_grad()
-def predict(model, codes, device, batch_size=1024):
-    """Plain and RC-averaged virus probabilities."""
+def predict(model, codes, device, batch_size=1024, rc=True):
+    """Plain and RC-averaged virus probabilities. With rc=False the reverse pass is skipped and the
+    second array repeats the first, so every caller keeps working on strand-specific tasks."""
     model.eval()
     plain, averaged = [], []
     for start in range(0, len(codes), batch_size):
         batch = codes[start : start + batch_size].to(device)
         with autocast(device):
             forward = torch.sigmoid(model(one_hot(batch)).float())
-            reverse = torch.sigmoid(model(one_hot(reverse_complement(batch))).float())
+            if rc:
+                reverse = torch.sigmoid(model(one_hot(reverse_complement(batch))).float())
         plain.append(forward.cpu())
-        averaged.append(((forward + reverse) / 2).cpu())
+        averaged.append(((forward + reverse) / 2).cpu() if rc else forward.cpu())
     return torch.cat(plain).flatten().numpy(), torch.cat(averaged).flatten().numpy()
 
 
@@ -136,6 +144,9 @@ def main():
     torch.manual_seed(args.seed)
     generator = torch.Generator().manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # ECO promoters are strand-specific: no reverse complement, as training augmentation or at test.
+    use_rc = {"auto": args.task != "eco", "on": True, "off": False}[args.rc]
+    print(f"reverse complement: {'on' if use_rc else 'off'} (--rc {args.rc})")
 
     # anell keeps its exp04 validation split (seed 0) for every training seed; eco/enh read split args.seed.
     train, validation, test = load_task(Path(args.data_path), args.task, args.seed if args.task in ("eco", "enh") else 0)
@@ -175,7 +186,7 @@ def main():
         order = torch.randperm(len(train_codes), generator=generator)
         for start in range(0, len(order), args.batch_size):
             index = order[start : start + args.batch_size]
-            codes, labels = augment(train_codes[index].to(device)), train_labels[index].to(device)
+            codes, labels = augment(train_codes[index].to(device), rc=use_rc), train_labels[index].to(device)
             with autocast(device):
                 loss = criterion(model(one_hot(codes)).float(), labels)
             optimizer.zero_grad(set_to_none=True)
@@ -185,7 +196,7 @@ def main():
             total, count = total + loss.item() * len(index), count + len(index)
         scheduler.step()
 
-        plain, averaged = predict(model, validation_codes, device)
+        plain, averaged = predict(model, validation_codes, device, rc=use_rc)
         row = {
             "epoch": epoch, "train_loss": total / count,
             "val_auroc": roc_auc_score(validation[2], plain), "val_ap": average_precision_score(validation[2], plain),
@@ -198,15 +209,15 @@ def main():
             best_ap, best_epoch = row["val_ap_rc"], epoch
             torch.save(model.state_dict(), out_dir / "best_model.pt")
         print(f"epoch {epoch:3d} | loss {row['train_loss']:.4f} | val AUROC {row['val_auroc_rc']:.4f} "
-              f"AP {row['val_ap_rc']:.4f} (RC-TTA) | best AP {best_ap:.4f} @ {best_epoch}", flush=True)
+              f"AP {row['val_ap_rc']:.4f} ({'RC-TTA' if use_rc else 'plain'}) | best AP {best_ap:.4f} @ {best_epoch}", flush=True)
         if epoch - best_epoch >= args.patience:
             break
 
     model.load_state_dict(torch.load(out_dir / "best_model.pt", map_location=device))
-    validation_plain, validation_averaged = predict(model, validation_codes, device)
-    test_plain, test_averaged = predict(model, test_codes, device)
+    validation_plain, validation_averaged = predict(model, validation_codes, device, rc=use_rc)
+    test_plain, test_averaged = predict(model, test_codes, device, rc=use_rc)
     result = {
-        "task": args.task, "init": args.init, "seed": args.seed,
+        "task": args.task, "init": args.init, "seed": args.seed, "rc": use_rc,
         "encoder": args.encoder if args.init == "jepa" else None,
         "parameters": parameter_count(model),
         "best_epoch": best_epoch, "epochs_run": len(history), "minutes": (time.time() - started) / 60,
@@ -229,6 +240,9 @@ def parse_args():
     parser.add_argument("--save-dir", required=True)
     parser.add_argument("--seed", type=int, default=0,
                         help="training seed; for eco/enh also the OtherDatasets split (1933, 1969 or 2020)")
+    parser.add_argument("--rc", choices=["auto", "on", "off"], default="auto",
+                        help="reverse complement as training augmentation and test-time averaging "
+                             "(auto: off on eco, on elsewhere)")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=120)
     parser.add_argument("--warmup-epochs", type=int, default=5)

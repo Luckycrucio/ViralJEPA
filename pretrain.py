@@ -193,9 +193,19 @@ def save_plots(out_dir):
     plt.close(fig)
 
 
+def pretrain_dir(save_dir, seed):
+    """Output folder of one pretraining seed: <save-dir>/pretrain_s<seed>. Runs made before
+    multi-seed pretraining kept a single <save-dir>/pretrain; that folder is still used when it
+    already holds an encoder, so exp04/exp05/exp06 resume and skip exactly as before."""
+    legacy = Path(save_dir) / "pretrain"
+    if seed == 0 and (legacy / "encoder.pt").exists():
+        return legacy
+    return Path(save_dir) / f"pretrain_s{seed}"
+
+
 def main():
     args = parse_args()
-    out_dir = Path(args.save_dir) / "pretrain"
+    out_dir = pretrain_dir(args.save_dir, args.seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     if (out_dir / "encoder.pt").exists():
         print("Pretraining already finished:", out_dir / "encoder.pt")
@@ -413,7 +423,8 @@ def parse_args():
     parser.add_argument("--eval-every", type=int, default=5_000)
     parser.add_argument("--probe-train-size", type=int, default=50_000)
     parser.add_argument("--max-windows", type=int, default=0, help="debug: use only the first N windows")
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=0,
+                        help="pretraining seed; the run is written to <save-dir>/pretrain_s<seed>")
     return parser.parse_args()
 
 
