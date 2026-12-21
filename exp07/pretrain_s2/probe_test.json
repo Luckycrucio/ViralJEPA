@@ -1,0 +1,24 @@
+{
+  "random_init": {
+    "probe_auroc": 0.8489632625028131,
+    "probe_ap": 0.14002009851418543,
+    "rankme": 58.511474609375,
+    "feature_std": 0.19702927768230438,
+    "mean_probe_auroc": 0.8463595378600229,
+    "mean_probe_ap": 0.1334893678399248,
+    "mean_rankme": 44.35430145263672,
+    "mean_feature_std": 0.16105332970619202
+  },
+  "jepa_target_encoder": {
+    "probe_auroc": 0.9160262914309968,
+    "probe_ap": 0.367889386502357,
+    "rankme": 161.18402099609375,
+    "feature_std": 0.31297966837882996,
+    "mean_probe_auroc": 0.8941737190424464,
+    "mean_probe_ap": 0.2913753075926564,
+    "mean_rankme": 154.957275390625,
+    "mean_feature_std": 0.3257828652858734
+  },
+  "steps": 60000,
+  "pretrain_hours": 2.084054967959723
+}

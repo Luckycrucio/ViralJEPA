@@ -21,6 +21,7 @@ result.json records "rc": false."""
 import argparse
 import json
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,18 @@ import torch.nn.functional as F
 from sklearn.metrics import average_precision_score, confusion_matrix, matthews_corrcoef, precision_recall_curve, roc_auc_score
 
 from model import CODE, WINDOW, ViralJEPAClassifier, ViralJEPAEncoder, augment, autocast, one_hot, parameter_count, read_csv, reverse_complement
+
+
+def average_weights(states):
+    """Mean of several epochs' weights (SWA). Only floating-point tensors are averaged; anything
+    else (there are no buffers with running statistics in this model) is taken from the last."""
+    averaged = {}
+    for key, value in states[-1].items():
+        if value.is_floating_point():
+            averaged[key] = torch.stack([state[key].float() for state in states]).mean(0).to(value.dtype)
+        else:
+            averaged[key] = value.clone()
+    return averaged
 
 
 class FocalLoss(nn.Module):
@@ -82,20 +95,54 @@ def load_task(data, task, seed=0):
 
 
 @torch.no_grad()
-def predict(model, codes, device, batch_size=1024, rc=True):
+def predict(model, codes, device, batch_size=1024, rc=True, logits=False):
     """Plain and RC-averaged virus probabilities. With rc=False the reverse pass is skipped and the
-    second array repeats the first, so every caller keeps working on strand-specific tasks."""
+    second array repeats the first, so every caller keeps working on strand-specific tasks.
+
+    With logits=True the raw pre-sigmoid scores are returned as well, as
+    (plain_prob, rc_prob, plain_logit, rc_logit). The probabilities are unchanged -- RC-TTA still
+    averages the two *probabilities*, which is what every metric in this repo has always used --
+    while rc_logit is the mean of the two raw logits. Logits are what downstream fusion needs:
+    probabilities saturate at the tails, so averaging or recalibrating them across models throws
+    away exactly the separation that the tails carry."""
     model.eval()
-    plain, averaged = [], []
+    plain, averaged, plain_logit, averaged_logit = [], [], [], []
     for start in range(0, len(codes), batch_size):
         batch = codes[start : start + batch_size].to(device)
         with autocast(device):
-            forward = torch.sigmoid(model(one_hot(batch)).float())
-            if rc:
-                reverse = torch.sigmoid(model(one_hot(reverse_complement(batch))).float())
-        plain.append(forward.cpu())
-        averaged.append(((forward + reverse) / 2).cpu() if rc else forward.cpu())
-    return torch.cat(plain).flatten().numpy(), torch.cat(averaged).flatten().numpy()
+            forward = model(one_hot(batch)).float()
+            reverse = model(one_hot(reverse_complement(batch))).float() if rc else forward
+        plain.append(torch.sigmoid(forward).cpu())
+        averaged.append(((torch.sigmoid(forward) + torch.sigmoid(reverse)) / 2).cpu() if rc
+                        else torch.sigmoid(forward).cpu())
+        plain_logit.append(forward.cpu())
+        averaged_logit.append(((forward + reverse) / 2).cpu() if rc else forward.cpu())
+    flat = lambda parts: torch.cat(parts).flatten().numpy()
+    if logits:
+        return flat(plain), flat(averaged), flat(plain_logit), flat(averaged_logit)
+    return flat(plain), flat(averaged)
+
+
+def write_logits(save_dir, name, split, ids, labels, probabilities, logit_values, meta):
+    """One prediction file per (run, split) under <save-dir>/logits/, in a single schema for every
+    task, init, seed and noise set, so files from different models column-join on `id`.
+
+    `logit` / `logit_rc` are pre-sigmoid (rc = mean of the forward and reverse logits);
+    `prob` / `prob_rc` are the probabilities the metrics in result.json are computed from
+    (rc = mean of the two probabilities). Each run also drops a manifest shard; report.py merges
+    the shards into logits/manifest.json, which avoids a read-modify-write race if runs are ever
+    launched in parallel."""
+    (plain_prob, rc_prob), (plain_logit, rc_logit) = probabilities, logit_values
+    folder = Path(save_dir) / "logits"
+    (folder / "manifest").mkdir(parents=True, exist_ok=True)
+    path = folder / f"{name}_{split}.csv"
+    frame = pd.DataFrame({"id": ids, "label": labels, "logit": plain_logit, "logit_rc": rc_logit,
+                          "prob": plain_prob, "prob_rc": rc_prob})
+    frame.to_csv(path, index=False)
+    shard = folder / "manifest" / f"{name}_{split}.json"
+    shard.write_text(json.dumps({"file": path.name, "split": split, "rows": len(frame),
+                                 "positives": int(np.sum(labels)), **meta}, indent=2) + "\n")
+    return path
 
 
 def f1_threshold(labels, probabilities):
@@ -177,7 +224,14 @@ def main():
     # the stem, CLS token, positions and the new MLP train. For a pretrained encoder this is LP-FT
     # (fit the head before the features move). Frozen parameters get no gradient, so AdamW skips
     # them, weight decay included.
+    # Checkpoint selection is smoothed and averaged, because the raw argmax of a flat validation
+    # curve is a free source of seed-to-seed variance: in exp07 the pretrained arm stopped at
+    # epochs 27/58/48 on anell while the random arm sat at 94-113, and the spread of the pretrained
+    # arm was four times the random one. `--selection-window` scores each epoch by the trailing
+    # mean of validation AP instead of its own value, and `--swa-epochs` saves the average of the
+    # last few epochs' weights rather than one epoch's. Both are fixed constants, not tuned.
     best_ap, best_epoch, history, started = -1.0, 0, [], time.time()
+    recent_weights, smoothed_ap = deque(maxlen=max(1, args.swa_epochs)), deque(maxlen=max(1, args.selection_window))
     for epoch in range(1, args.epochs + 1):
         frozen = epoch <= args.freeze_epochs
         model.encoder.transformer.requires_grad_(not frozen)
@@ -203,28 +257,49 @@ def main():
             "val_auroc_rc": roc_auc_score(validation[2], averaged), "val_ap_rc": average_precision_score(validation[2], averaged),
             "lr": optimizer.param_groups[0]["lr"], "transformer_frozen": frozen, "minutes": (time.time() - started) / 60,
         }
+        # Collect weights for averaging only once the Transformer is training: across the freeze
+        # boundary the model moves too far for an average of the two sides to mean anything.
+        if epoch > args.freeze_epochs:
+            recent_weights.append({k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()})
+        smoothed_ap.append(row["val_ap_rc"])
+        row["val_ap_rc_smoothed"] = float(np.mean(smoothed_ap))
         history.append(row)
         pd.DataFrame(history).to_csv(out_dir / "history.csv", index=False)
-        if row["val_ap_rc"] > best_ap:
-            best_ap, best_epoch = row["val_ap_rc"], epoch
-            torch.save(model.state_dict(), out_dir / "best_model.pt")
+        if row["val_ap_rc_smoothed"] > best_ap:
+            best_ap, best_epoch = row["val_ap_rc_smoothed"], epoch
+            torch.save(average_weights(recent_weights) if recent_weights else model.state_dict(),
+                       out_dir / "best_model.pt")
         print(f"epoch {epoch:3d} | loss {row['train_loss']:.4f} | val AUROC {row['val_auroc_rc']:.4f} "
-              f"AP {row['val_ap_rc']:.4f} ({'RC-TTA' if use_rc else 'plain'}) | best AP {best_ap:.4f} @ {best_epoch}", flush=True)
+              f"AP {row['val_ap_rc']:.4f} (smoothed {row['val_ap_rc_smoothed']:.4f}, "
+              f"{'RC-TTA' if use_rc else 'plain'}) | best {best_ap:.4f} @ {best_epoch}", flush=True)
         if epoch - best_epoch >= args.patience:
             break
 
     model.load_state_dict(torch.load(out_dir / "best_model.pt", map_location=device))
-    validation_plain, validation_averaged = predict(model, validation_codes, device, rc=use_rc)
-    test_plain, test_averaged = predict(model, test_codes, device, rc=use_rc)
+    validation_plain, validation_averaged, validation_logit, validation_logit_rc = predict(
+        model, validation_codes, device, rc=use_rc, logits=True)
+    test_plain, test_averaged, test_logit, test_logit_rc = predict(model, test_codes, device, rc=use_rc, logits=True)
+    name = f"{args.task}_{args.init}_s{args.seed}"
     result = {
         "task": args.task, "init": args.init, "seed": args.seed, "rc": use_rc,
         "encoder": args.encoder if args.init == "jepa" else None,
         "parameters": parameter_count(model),
         "best_epoch": best_epoch, "epochs_run": len(history), "minutes": (time.time() - started) / 60,
-        "validation_ap_rc": best_ap,
+        # The selected model is an average of the last epochs' weights, so its own validation AP is
+        # not the smoothed score that selected it: both are recorded.
+        "selection_ap_rc_smoothed": best_ap,
+        "selection_window": args.selection_window, "swa_epochs": args.swa_epochs,
+        "validation_ap_rc": float(average_precision_score(validation[2], validation_averaged)),
         "test": metrics(test[2], test_plain, f1_threshold(validation[2], validation_plain)),
         "test_rc": metrics(test[2], test_averaged, f1_threshold(validation[2], validation_averaged)),
     }
+    meta = {"task": args.task, "init": args.init, "seed": args.seed, "rc": use_rc,
+            "encoder": args.encoder if args.init == "jepa" else None, "model": name}
+    write_logits(args.save_dir, name, "validation", validation[0], validation[2],
+                 (validation_plain, validation_averaged), (validation_logit, validation_logit_rc), meta)
+    write_logits(args.save_dir, name, "test", test[0], test[2],
+                 (test_plain, test_averaged), (test_logit, test_logit_rc), meta)
+    # Kept for the existing readers (report.py, noise_eval.py ensemble).
     pd.DataFrame({"id": test[0], "label": test[2], "probability": test_plain, "probability_rc": test_averaged}).to_csv(
         out_dir / "test_predictions.csv", index=False)
     (out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -252,6 +327,10 @@ def parse_args():
     parser.add_argument("--transformer-lr", type=float, default=5e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--patience", type=int, default=15)
+    parser.add_argument("--selection-window", type=int, default=3,
+                        help="epochs in the trailing mean of validation AP used to pick the checkpoint (1 = argmax)")
+    parser.add_argument("--swa-epochs", type=int, default=5,
+                        help="epochs whose weights are averaged into the saved checkpoint (1 = no averaging)")
     return parser.parse_args()
 
 

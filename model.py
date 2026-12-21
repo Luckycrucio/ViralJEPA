@@ -3,6 +3,7 @@ the Transformer (as in Viraminer3), the JEPA-DNA style token predictor, the BYOL
 and a GPU batch pipeline over 2-bit base codes (A=0, C=1, G=2, T=3, N=4)."""
 
 import csv
+import json
 import math
 from pathlib import Path
 
@@ -35,23 +36,52 @@ def read_csv(path):
     return np.array(ids), CODE[raw], np.array(labels)
 
 
+def read_ids(path):
+    """Only column 0 of a ViraMiner-format CSV. Much cheaper than read_csv when an older run
+    already cached the window codes and only the id-derived arrays are missing."""
+    with open(path) as handle:
+        return [row[0] for row in csv.reader(handle) if len(row) == 3]
+
+
+def parse_ids(ids):
+    """Window id = category|source|record|start|strand.
+
+    -> int64 group (windows of one record share a group), int64 start (offset of the window in that
+    record) and int8 category, plus the category names. `start` is what conditions the global
+    predictor on how far apart the two views are; `category` is used only for logging and for the
+    genome-consistency probe, never as a training signal."""
+    fields = [i.rsplit("|", 2) for i in ids]                       # [record_key, start, strand]
+    _, groups = np.unique([f[0] for f in fields], return_inverse=True)
+    starts = np.array([int(f[1]) for f in fields], dtype=np.int64)
+    names, categories = np.unique([i.split("|", 1)[0] for i in ids], return_inverse=True)
+    return groups.astype(np.int64), starts, categories.astype(np.int8), list(names)
+
+
 def load_corpus(corpus_dir, cache):
-    """All pretraining windows as one uint8 array, plus an int64 group per window: windows cut from
-    the same record (genome, contig or chromosome) share a group. Both are cached as .npy after
-    the first parse; an exp03 codes cache is reused and only the groups are added."""
+    """All pretraining windows as one uint8 array, plus, per window, its record group, its offset
+    inside that record and its category. Every array is cached as .npy next to `cache`, so a run
+    that already holds the exp03-exp07 codes/groups caches only parses the ids again."""
     cache = Path(cache)
-    groups_cache = cache.with_name(cache.stem + "_groups.npy")
-    if cache.exists() and groups_cache.exists():
-        return np.load(cache), np.load(groups_cache)
+    side = {name: cache.with_name(f"{cache.stem}_{name}.npy") for name in ("groups", "starts", "categories")}
+    names_cache = cache.with_name(cache.stem + "_category_names.json")
+    if cache.exists() and all(p.exists() for p in side.values()) and names_cache.exists():
+        return (np.load(cache), np.load(side["groups"]), np.load(side["starts"]),
+                np.load(side["categories"]), json.loads(names_cache.read_text()))
     shards = sorted(Path(corpus_dir).glob("pretrain_corpus_*.csv"))
-    parsed = [read_csv(shard) for shard in shards]
-    codes = np.concatenate([codes for _, codes, _ in parsed])
-    # Window id = category|source|record|start|strand; the group key drops start and strand.
-    _, groups = np.unique([i.rsplit("|", 2)[0] for ids, _, _ in parsed for i in ids], return_inverse=True)
-    if not cache.exists():
+    if cache.exists():                       # codes already cached: parse the ids only
+        codes = np.load(cache)
+        ids = [i for shard in shards for i in read_ids(shard)]
+    else:
+        parsed = [read_csv(shard) for shard in shards]
+        codes = np.concatenate([c for _, c, _ in parsed])
+        ids = [i for shard_ids, _, _ in parsed for i in shard_ids]
         np.save(cache, codes)
-    np.save(groups_cache, groups.astype(np.int64))
-    return codes, groups.astype(np.int64)
+    groups, starts, categories, names = parse_ids(ids)
+    np.save(side["groups"], groups)
+    np.save(side["starts"], starts)
+    np.save(side["categories"], categories)
+    names_cache.write_text(json.dumps(names) + "\n")
+    return codes, groups, starts, categories, names
 
 
 def reverse_complement(codes):
@@ -154,6 +184,16 @@ def sinusoidal(count, dim):
     return table[None]
 
 
+def sinusoidal_scalar(values, dim):
+    """Sinusoidal embedding of a continuous scalar, on the same frequency ladder as `sinusoidal`.
+    Used for the genomic separation of the two views, so the conditioning adds no hyperparameter of
+    its own (no bin count, no learned table)."""
+    frequency = torch.exp(torch.arange(0, dim, 2, device=values.device, dtype=torch.float32)
+                          * (-math.log(10000.0) / dim))
+    angles = values.float().reshape(-1, 1) * frequency[None]
+    return torch.cat([angles.sin(), angles.cos()], dim=-1).reshape(*values.shape, dim)
+
+
 class JEPAPredictor(nn.Module):
     """JEPA-DNA predictor: 4 pre-norm layers at half the encoder width, 3 heads, frozen sinusoidal
     positions. Takes the context encoder's CLS and tokens; masked tokens are replaced by a learnable
@@ -194,6 +234,35 @@ def mlp(*dims):
     for width_in, width_out in zip(dims[:-2], dims[1:-1]):
         layers += [nn.Linear(width_in, width_out), nn.LayerNorm(width_out), nn.GELU()]
     return nn.Sequential(*layers, nn.Linear(dims[-2], dims[-1]))
+
+
+class GlobalPredictor(nn.Module):
+    """BYOL-style predictor of the other view's projected CLS, conditioned on how far apart the two
+    views sit in their shared record.
+
+    Why the conditioning: window B is drawn at random from the record, so an *unconditioned*
+    predictor's loss-minimising output is the record's centroid, and the loss is floored at the
+    within-record variance however good the encoder becomes. In corpus_v5 that floor is large --
+    windows of one record agree only weakly (centred 4-mer cosine ~0.20 overall, ~0.01 on human
+    chromosomes, where a random pair of windows is typically 100 Mbp apart) -- which is why the
+    global term sits only ~10% below its batch-mean baseline while the token and k-mer terms reach
+    16-19%. Telling the predictor the separation turns "predict a random window of this genome"
+    into "predict a window this far away", which is answerable, and lets near and far pairs stop
+    competing for the same output.
+
+    The separation enters as sinusoidal features of log1p(|start_A - start_B|): a continuous
+    encoding with no bin count or learned table, so nothing here needs tuning. The predictor is
+    discarded after pretraining, exactly as before, so the encoder never reads a distance."""
+
+    def __init__(self, dim, distance_dim=64):
+        super().__init__()
+        self.distance_dim = distance_dim
+        self.net = mlp(dim + distance_dim, dim, dim)
+
+    def forward(self, z, log_distance):
+        features = sinusoidal_scalar(log_distance, self.distance_dim).to(z.dtype)
+        return self.net(torch.cat([z, features], dim=-1))
+
 
 
 class ViralJEPAClassifier(nn.Module):

@@ -49,8 +49,8 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
-from model import (JEPAPredictor, ViralJEPAEncoder, augment, autocast, load_corpus, mlp, one_hot, parameter_count,
-                   read_csv, reverse_complement)
+from model import (GlobalPredictor, JEPAPredictor, ViralJEPAEncoder, augment, autocast, load_corpus, mlp, one_hot,
+                   parameter_count, read_csv, reverse_complement)
 
 
 def span_mask(batch_size, token_count, progress, device):
@@ -76,13 +76,24 @@ def scattered_mask(span, rate):
     return (torch.rand(span.shape, device=span.device) < rate) & ~span
 
 
-def partner(index, group_start, group_size):
-    """Another window of the same record when it has one, else the window itself. The corpus is
-    sorted by group, so a group is the range [start, start + size)."""
+def partner(index, group_start, group_size, views=1):
+    """`views` other windows of the same record, shape (views, batch), plus a per-window mask that
+    is False where the record holds a single window. The corpus is sorted by group, so a group is
+    the range [start, start + size).
+
+    Singletons (4.81% of corpus_v5 draws, all of them ViraMiner, whose every window is its own
+    record) get the window itself, as before, but the mask now lets the caller drop them from the
+    sequence-level loss instead of training it to predict A from A -- a plain augmentation
+    invariance that the global term was silently averaging in.
+
+    Drawing `views` partners rather than one averages the global loss over several windows of the
+    same record, which is the cheapest way to cut the variance of the noisiest term: the partners
+    only ever pass through the no-grad target encoder."""
     start, size = group_start[index], group_size[index]
-    other = start + (torch.rand(len(index), device=index.device) * (size - 1)).long()
+    draw = torch.rand(views, len(index), device=index.device)
+    other = start + (draw * (size - 1)).long()
     other = other + (other >= index).long()  # skip the window itself
-    return torch.where(size > 1, other, index)
+    return torch.where(size > 1, other, index), size > 1
 
 
 def kmer_profile(codes, k=4):
@@ -164,10 +175,152 @@ def linear_probe(encoder, train, evaluation, device):
             **fit_probe(train_mean, train[1], evaluation_mean, evaluation[1], "mean_")}
 
 
+# ------------------------------------------------------- genome consistency (GCS)
+#
+# Does the encoder actually place windows of one genome near each other? The pretext losses cannot
+# answer that: they fall as the predictor gets better at the *average* window, and three exp07
+# seeds reached near-identical loss and probe scores while differing 5.7 AUROC points on the unseen
+# family. GCS measures the property directly, on records the pretraining sampler never sees, with
+# no label, no fine-tuning and no evaluation set of any kind -- so it can rank pretraining runs on
+# its own, before a single classifier is trained.
+#
+# Reference points on the same axis, measured on corpus_v5 with centred 4-mer profiles (what plain
+# composition already achieves, so the encoder has to beat them): AUC 0.805 overall, 0.814
+# bacteria, 0.800 virus_eukaryotic, 0.780 virus_prokaryotic, 0.518 human; alignment 0.203 overall.
+
+
+def build_gcs_probe(path, groups, starts, categories, category_names, held_out, records, per_record, rng):
+    """A fixed probe set drawn from the held-out records, written once per run and reused by every
+    seed, so the numbers are comparable across seeds and across experiments."""
+    if Path(path).exists():
+        return dict(np.load(path, allow_pickle=False))
+    eligible = np.flatnonzero(held_out)
+    order = eligible[np.argsort(groups[eligible], kind="stable")]
+    bounds = np.flatnonzero(np.r_[True, groups[order][1:] != groups[order][:-1]])
+    sizes = np.diff(np.r_[bounds, len(order)])
+    usable = np.flatnonzero(sizes >= per_record)
+    # Stratify across categories, so human (25 records) and the viral categories both appear.
+    chosen = []
+    by_category = categories[order][bounds[usable]]
+    for value in np.unique(by_category):
+        members = usable[by_category == value]
+        quota = max(1, round(records * len(members) / len(usable)))
+        chosen.append(rng.choice(members, min(quota, len(members)), replace=False))
+    chosen = np.concatenate(chosen)
+    index = np.concatenate([rng.choice(order[bounds[c] : bounds[c] + sizes[c]], per_record, replace=False)
+                            for c in chosen])
+    probe = {"index": index, "group": groups[index], "start": starts[index], "category": categories[index],
+             "category_names": np.array(category_names)}
+    np.savez(path, **probe)
+    return probe
+
+
+def auc_from_samples(positive, negative):
+    """P(a positive scores above a negative), rank form."""
+    if not len(positive) or not len(negative):
+        return float("nan")
+    ranks = pd.Series(np.concatenate([positive, negative])).rank().to_numpy()
+    n = len(positive)
+    return float((ranks[:n].sum() - n * (n + 1) / 2) / (n * len(negative)))
+
+
+def gcs_pairs(group, start, category, rng, min_gap, count):
+    """Index pairs sharing a record and at least `min_gap` bp apart, and pairs from different
+    records of the same category. The gap matters: windows are 300 bp, so a closer partner shares
+    literal sequence, and overlapping pairs score 0.60-0.68 in every category -- including human,
+    whose true value is 0.10 -- which would be copying, not genome consistency."""
+    within_a, within_b, between_a, between_b = [], [], [], []
+    for value in np.unique(group):
+        members = np.flatnonzero(group == value)
+        for i in range(len(members)):
+            for j in range(i + 1, len(members)):
+                if abs(int(start[members[i]]) - int(start[members[j]])) >= min_gap:
+                    within_a.append(members[i])
+                    within_b.append(members[j])
+    within_a, within_b = np.array(within_a, int), np.array(within_b, int)
+    for value in np.unique(category):
+        members = np.flatnonzero(category == value)
+        if len(members) < 2:
+            continue
+        quota = max(1, round(count * len(members) / len(category)))
+        left, right = rng.choice(members, quota), rng.choice(members, quota)
+        keep = group[left] != group[right]
+        between_a.append(left[keep])
+        between_b.append(right[keep])
+    return within_a, within_b, np.concatenate(between_a), np.concatenate(between_b)
+
+
+@torch.no_grad()
+def retrieval_at_1(features, group, device, chunk=2048):
+    """Fraction of windows whose nearest neighbour in the probe set shares its record."""
+    x = torch.from_numpy(features).to(device)
+    g = torch.from_numpy(group.astype(np.int64)).to(device)
+    hits, total = 0, 0
+    for start in range(0, len(x), chunk):
+        block = x[start : start + chunk]
+        similarity = block @ x.T
+        similarity[torch.arange(len(block), device=device), torch.arange(start, start + len(block), device=device)] = -2
+        nearest = similarity.argmax(1)
+        hits += int((g[nearest] == g[start : start + len(block)]).sum())
+        total += len(block)
+    return hits / max(1, total)
+
+
+def gcs_block(features, probe, device, rng, min_gap, prefix):
+    """GCS for one feature set (CLS or mean-pool), overall and per category."""
+    group, start, category = probe["group"], probe["start"], probe["category"]
+    names = list(probe["category_names"])
+    features = features.astype(np.float64)
+    for value in np.unique(category):                       # centre per category, then L2-normalise
+        mask = category == value
+        features[mask] -= features[mask].mean(0, keepdims=True)
+    features /= np.maximum(np.linalg.norm(features, axis=1, keepdims=True), 1e-12)
+    features = features.astype(np.float32)
+
+    wa, wb, ba, bb = gcs_pairs(group, start, category, rng, min_gap, 200_000)
+    within = (features[wa] * features[wb]).sum(1)
+    between = (features[ba] * features[bb]).sum(1)
+    gap = np.abs(start[wa].astype(np.int64) - start[wb].astype(np.int64))
+    out = {
+        f"{prefix}gcs_auc": auc_from_samples(within, between),
+        f"{prefix}gcs_align": float(within.mean() - between.mean()),
+        f"{prefix}gcs_retrieval1": retrieval_at_1(features, group, device),
+        f"{prefix}uniformity": float(between.mean()),
+    }
+    # Near vs far: a model that only wins on near pairs has learned local sequence continuity, not
+    # which genome a window came from.
+    for label, keep in (("near", gap < 1_000), ("far", gap >= 10_000)):
+        out[f"{prefix}gcs_auc_{label}"] = auc_from_samples(within[keep], between)
+    for value in np.unique(category):
+        name = names[int(value)]
+        keep_w, keep_b = category[wa] == value, category[ba] == value
+        out[f"{prefix}gcs_auc_{name}"] = auc_from_samples(within[keep_w], between[keep_b])
+        out[f"{prefix}gcs_align_{name}"] = float(within[keep_w].mean() - between[keep_b].mean()) \
+            if keep_w.any() and keep_b.any() else float("nan")
+    return out
+
+
+def genome_consistency(encoder, codes, probe, device, min_gap=300, seed=0):
+    """GCS of one encoder on the held-out probe set, for the CLS output and the mean-pooled
+    tokens. Features are RC-averaged, as in the linear probe."""
+    cls_features, mean_features = embed(encoder, codes, device)
+    rng = np.random.default_rng(seed)
+    return {**gcs_block(cls_features, probe, device, rng, min_gap, ""),
+            **gcs_block(mean_features, probe, device, np.random.default_rng(seed), min_gap, "mean_")}
+
+
+def kmer_gcs(codes, probe, device, min_gap=300, seed=0):
+    """The same score computed on raw 4-mer profiles: the floor that composition alone reaches."""
+    profiles = []
+    for start in range(0, len(codes), 4096):
+        profiles.append(kmer_profile(codes[start : start + 4096].to(device)).float().cpu().numpy())
+    return gcs_block(np.concatenate(profiles), probe, device, np.random.default_rng(seed), min_gap, "")
+
+
 def save_plots(out_dir):
     history = pd.read_csv(out_dir / "history.csv")
     probes = pd.read_csv(out_dir / "probe_history.csv")
-    fig, axes = plt.subplots(1, 4, figsize=(20, 4.5))
+    fig, axes = plt.subplots(1, 5, figsize=(25, 4.5))
     for column in ("jepa", "jepa_constant", "global", "global_constant", "kmer", "kmer_constant", "mlm",
                    "variance", "covariance"):
         axes[0].plot(history["step"], history[column], label=column)
@@ -186,6 +339,20 @@ def save_plots(out_dir):
     axes[3].plot(probes["step"], probes["mean_rankme"], marker="o", label="mean-pool")
     axes[3].set(title="RankMe of features (max 288)", xlabel="step")
     axes[3].legend()
+    if "gcs_auc" in probes:
+        for column, label in (("gcs_auc", "CLS, all pairs"), ("gcs_auc_near", "CLS, < 1 kb"),
+                              ("gcs_auc_far", "CLS, > 10 kb"), ("mean_gcs_auc", "mean-pool, all pairs")):
+            if column in probes:
+                axes[4].plot(probes["step"], probes[column], marker="o", label=label)
+        axes[4].axhline(0.805, color="gray", ls="--", label="4-mer floor (corpus_v5)")
+        axes[4].axhline(0.5, color="black", ls=":", lw=0.8)
+        axes[4].set(title="Genome consistency, held-out records", xlabel="step", ylabel="AUC")
+        axes[4].legend(fontsize=7)
+    if "align_gap" in history:
+        twin = axes[1].twinx()
+        twin.plot(history["step"], history["align_gap"], color="tab:red", lw=0.8, label="alignment gap")
+        twin.set_ylabel("alignment gap")
+        twin.legend(fontsize=7, loc="lower right")
     for axis in axes:
         axis.grid(alpha=0.3)
     fig.tight_layout()
@@ -218,18 +385,36 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     started = time.time()
-    corpus, groups = load_corpus(args.corpus_dir, Path(args.save_dir) / "corpus_codes.npy")
+    corpus, groups, starts, categories, category_names = load_corpus(
+        args.corpus_dir, Path(args.save_dir) / "corpus_codes.npy")
     if args.max_windows:
-        corpus, groups = corpus[: args.max_windows], groups[: args.max_windows]
+        corpus, groups, starts, categories = (a[: args.max_windows] for a in (corpus, groups, starts, categories))
     # Sort by group, so that each group is a contiguous range of rows.
     order = np.argsort(groups, kind="stable")
-    corpus, groups = corpus[order], groups[order]
+    corpus, groups, starts, categories = corpus[order], groups[order], starts[order], categories[order]
     _, first, inverse, size = np.unique(groups, return_index=True, return_inverse=True, return_counts=True)
     group_start = torch.from_numpy(first[inverse]).to(device)
     group_size = torch.from_numpy(size[inverse]).to(device)
+
+    # Records held out of training for the genome-consistency probe. The draw is seeded on the
+    # corpus alone, never on --seed, so all pretraining seeds hold out the same records and their
+    # GCS numbers are directly comparable.
+    unique_groups = np.unique(groups)
+    reserved = unique_groups[np.random.default_rng(20_251_221).random(len(unique_groups)) < args.gcs_holdout]
+    held_out = np.isin(groups, reserved)
+    gcs_probe = build_gcs_probe(Path(args.save_dir) / "gcs_probe.npz", groups, starts, categories,
+                                category_names, held_out, args.gcs_records, args.gcs_windows,
+                                np.random.default_rng(7))
+
+    window_start = torch.from_numpy(starts).to(device)
+    window_category = torch.from_numpy(categories.astype(np.int64)).to(device)
     corpus = torch.from_numpy(corpus).to(device)
+    trainable = torch.from_numpy(np.flatnonzero(~held_out)).to(device)
+    gcs_codes = corpus[torch.from_numpy(gcs_probe["index"]).to(device)]
     print(f"Corpus: {len(corpus):,} windows in {len(size):,} records ({int((size == 1).sum()):,} single-window), "
           f"loaded in {time.time() - started:.0f} s")
+    print(f"GCS: {len(gcs_probe['index']):,} windows from {len(np.unique(gcs_probe['group'])):,} held-out records; "
+          f"{len(trainable):,} windows left for training", flush=True)
 
     data = Path(args.data_path)
     _, train_codes, train_labels = read_csv(data / "fullset_train.csv")
@@ -245,7 +430,7 @@ def main():
     target = deepcopy(nn.ModuleList([encoder, projector])).requires_grad_(False).eval()
     target_encoder, target_projector = target
     predictor = JEPAPredictor(dim, encoder.token_count).to(device)
-    global_predictor = mlp(args.projector_dim, args.projector_dim, args.projector_dim).to(device)
+    global_predictor = GlobalPredictor(args.projector_dim).to(device)
     kmer_head = nn.Linear(dim, 4 ** 4).to(device)
     mlm_head = nn.Linear(dim, 2 * 4).to(device)  # 2 bases per token (stem stride 2)
     online = nn.ModuleList([encoder, predictor, mlm_head, projector, global_predictor, kmer_head])
@@ -272,22 +457,35 @@ def main():
         probes = [row for row in pd.read_csv(out_dir / "probe_history.csv").to_dict("records") if row["step"] <= step]
         print(f"Resumed at step {step}")
     else:
-        probes.append({"step": 0, **linear_probe(target_encoder, probe_train, probe_val, device)})
+        probes.append({"step": 0, **linear_probe(target_encoder, probe_train, probe_val, device),
+                       **genome_consistency(target_encoder, gcs_codes, gcs_probe, device, args.gcs_min_gap, args.seed)})
         pd.DataFrame(probes).to_csv(out_dir / "probe_history.csv", index=False)
         print("Random init probe:", probes[-1])
 
+    log_columns = (("loss", "jepa", "jepa_constant", "global", "global_constant", "global_shuffled", "align_gap",
+                    "kmer", "kmer_constant", "mlm", "mlm_accuracy", "variance", "covariance", "cls_std",
+                    "token_similarity", "mask_ratio", "distinct_views")
+                   + tuple(f"global_{name}" for name in category_names))
     token_count = encoder.token_count
-    order = torch.randperm(len(corpus), device=device)
-    cursor = (step * args.batch_size) % len(corpus)
+    order = trainable[torch.randperm(len(trainable), device=device)]
+    cursor = (step * args.batch_size) % len(trainable)
     running, window_started = [], time.time()
 
     while step < args.steps:
-        if cursor + args.batch_size > len(corpus):
-            order, cursor = torch.randperm(len(corpus), device=device), 0
+        if cursor + args.batch_size > len(trainable):
+            order, cursor = trainable[torch.randperm(len(trainable), device=device)], 0
         index = order[cursor : cursor + args.batch_size]
         cursor += args.batch_size
-        other = partner(index, group_start, group_size) if args.views == "record" else index
-        view_a, view_b = augment(corpus[index]), augment(corpus[other])
+        if args.views == "record":
+            others, has_partner = partner(index, group_start, group_size, args.views_per_record)
+        else:
+            others = index.expand(args.views_per_record, -1)
+            has_partner = torch.ones(len(index), dtype=torch.bool, device=device)
+        view_a = augment(corpus[index])
+        views_b = [augment(corpus[other]) for other in others]
+        # Genomic separation of each (A, B) pair, which conditions the global predictor.
+        log_distance = torch.log1p((window_start[others] - window_start[index][None]).abs().float())
+        batch_category = window_category[index]
         progress = step / args.steps
         for group in optimizer.param_groups:
             group["lr"] = lr_at(step, args)
@@ -304,8 +502,9 @@ def main():
             with torch.no_grad():
                 _, target_tokens, blocks = target_encoder(one_hot(view_a), return_blocks=args.target_blocks)
                 tokens_target = torch.stack([F.layer_norm(b.float(), b.shape[-1:]) for b in blocks]).mean(0)
-                target_z = target_projector(target_encoder(one_hot(view_b))[0]).float()
-                composition = kmer_profile(view_b)
+                # One target per partner view: (views, batch, projector_dim).
+                target_z = torch.stack([target_projector(target_encoder(one_hot(v))[0]).float() for v in views_b])
+                composition = kmer_profile(views_b[0])
 
             # Token JEPA: every masked span token, against the data2vec target. jepa_constant is the loss
             # of predicting the batch-mean target at each position.
@@ -316,8 +515,21 @@ def main():
             # CLS: BYOL-style prediction of the other view's target CLS, VICReg on the projector output,
             # and the other view's 4-mer profile.
             z = projector(context_cls).float()
-            global_loss = 1 - F.cosine_similarity(global_predictor(z).float(), target_z, dim=-1).mean()
-            global_constant = 1 - F.cosine_similarity(target_z.mean(0, keepdim=True), target_z, dim=-1).mean()
+            # Each partner is predicted with its own separation, and only windows whose record has
+            # more than one window count: a singleton's "partner" is the window itself, which would
+            # train an augmentation invariance rather than genome consistency.
+            weight = has_partner.float()
+            total_weight = weight.sum().clamp(min=1.0)
+            predicted_z = torch.stack([global_predictor(z, log_distance[v]).float() for v in range(len(views_b))])
+            pair_cosine = F.cosine_similarity(predicted_z, target_z, dim=-1).mean(0)        # (batch,)
+            global_loss = 1 - (pair_cosine * weight).sum() / total_weight
+            flat_target = target_z.reshape(-1, target_z.shape[-1])
+            global_constant = 1 - (F.cosine_similarity(flat_target.mean(0), target_z, dim=-1).mean(0)
+                                   * weight).sum() / total_weight
+            # Same prediction scored against another window's target: the gap between the two is
+            # how much of the global term is genome-specific rather than generic.
+            global_shuffled = 1 - (F.cosine_similarity(predicted_z, target_z.roll(1, dims=1), dim=-1).mean(0)
+                                   * weight).sum() / total_weight
             variance, covariance = variance_hinge(z, args.var_gamma), covariance_penalty(z)
             kmer = F.kl_div(F.log_softmax(kmer_head(context_cls).float(), -1), composition, reduction="batchmean")
             kmer_constant = F.kl_div(composition.mean(0, keepdim=True).clamp(min=1e-8).log().expand_as(composition),
@@ -343,19 +555,28 @@ def main():
             # sequence have collapsed onto one vector (exp03: 0.97).
             target_tokens = target_tokens.float()
             token_similarity = F.cosine_similarity(target_tokens, target_tokens.mean(1, keepdim=True), dim=-1).mean()
+        with torch.no_grad():
+            # Per-category global loss: which categories the sequence-level term is actually
+            # learning from. NaN where a category is absent from the batch, so the window mean
+            # below averages only the batches that had it.
+            pair_loss = 1 - pair_cosine.detach()
+            per_category = []
+            for value in range(len(category_names)):
+                members = (batch_category == value) & has_partner
+                per_category.append(pair_loss[members].mean() if bool(members.any())
+                                    else torch.tensor(float("nan"), device=device))
         running.append(torch.stack([loss.detach(), jepa.detach(), jepa_constant, global_loss.detach(), global_constant,
+                                    global_shuffled.detach(), (global_shuffled - global_loss).detach(),
                                     kmer.detach(), kmer_constant, mlm.detach(), accuracy, variance.detach(),
                                     covariance.detach(), context_cls.float().std(0).mean().detach(),
-                                    token_similarity, token_mask.float().mean(), (other != index).float().mean()]))
+                                    token_similarity, token_mask.float().mean(), weight.mean()] + per_category))
 
         if step % args.log_every == 0 or step == args.steps:
-            values = torch.stack(running).mean(0).tolist()
+            values = torch.stack(running).nanmean(0).tolist()
             elapsed = time.time() - window_started
             history.append({
                 "step": step, "epoch": step * args.batch_size / len(corpus), "lr": optimizer.param_groups[0]["lr"],
-                "ema_momentum": momentum, **dict(zip(("loss", "jepa", "jepa_constant", "global", "global_constant", "kmer",
-                                                      "kmer_constant", "mlm", "mlm_accuracy", "variance", "covariance",
-                                                      "cls_std", "token_similarity", "mask_ratio", "distinct_views"), values)),
+                "ema_momentum": momentum, **dict(zip(log_columns, values)),
                 "sequences_per_second": len(running) * args.batch_size / elapsed,
                 "hours": (history[-1]["hours"] if history else 0.0) + elapsed / 3600,
             })
@@ -363,14 +584,16 @@ def main():
             pd.DataFrame(history).to_csv(out_dir / "history.csv", index=False)
             row = history[-1]
             print(f"step {step:6d} | loss {row['loss']:.4f} jepa {row['jepa']:.4f} (const {row['jepa_constant']:.4f}) "
-                  f"global {row['global']:.4f} (const {row['global_constant']:.4f}) "
+                  f"global {row['global']:.4f} (const {row['global_constant']:.4f}, gap {row['align_gap']:+.4f}) "
                   f"kmer {row['kmer']:.4f} (const {row['kmer_constant']:.4f}) mlm {row['mlm']:.3f} "
                   f"acc {row['mlm_accuracy']:.3f} var {row['variance']:.3f} cov {row['covariance']:.4f} "
                   f"cls std {row['cls_std']:.3f} tsim {row['token_similarity']:.3f} mask {row['mask_ratio']:.2f} | "
                   f"{row['sequences_per_second']:.0f} seq/s", flush=True)
 
         if step % args.eval_every == 0 or step == args.steps:
-            probes.append({"step": step, **linear_probe(target_encoder, probe_train, probe_val, device)})
+            probes.append({"step": step, **linear_probe(target_encoder, probe_train, probe_val, device),
+                           **genome_consistency(target_encoder, gcs_codes, gcs_probe, device, args.gcs_min_gap,
+                                                args.seed)})
             pd.DataFrame(probes).to_csv(out_dir / "probe_history.csv", index=False)
             print("Probe:", probes[-1], flush=True)
             torch.save({"online": online.state_dict(), "target": target.state_dict(),
@@ -380,9 +603,16 @@ def main():
     full_train = (torch.from_numpy(train_codes), train_labels)
     test = (torch.from_numpy(test_codes), test_labels)
     torch.manual_seed(args.seed)
+    random_encoder = ViralJEPAEncoder(transformer_dim=dim).to(device)
     gate = {
-        "random_init": linear_probe(ViralJEPAEncoder(transformer_dim=dim).to(device), full_train, test, device),
+        "random_init": linear_probe(random_encoder, full_train, test, device),
         "jepa_target_encoder": linear_probe(target_encoder, full_train, test, device),
+        # Genome consistency on held-out records, with the two floors the encoder has to beat:
+        # a random encoder, and raw 4-mer composition.
+        "gcs_random_init": genome_consistency(random_encoder, gcs_codes, gcs_probe, device, args.gcs_min_gap, args.seed),
+        "gcs_jepa_target_encoder": genome_consistency(target_encoder, gcs_codes, gcs_probe, device, args.gcs_min_gap,
+                                                      args.seed),
+        "gcs_kmer_profile": kmer_gcs(gcs_codes, gcs_probe, device, args.gcs_min_gap, args.seed),
         "steps": step,
         "pretrain_hours": history[-1]["hours"] if history else None,
     }
@@ -409,6 +639,15 @@ def parse_args():
     parser.add_argument("--ema-end", type=float, default=1.0)
     parser.add_argument("--views", choices=["record", "window"], default="record",
                         help="second view: another window of the same record, or the same window re-augmented")
+    parser.add_argument("--views-per-record", type=int, default=4,
+                        help="partners drawn per step; the global loss is averaged over them (target encoder only)")
+    parser.add_argument("--gcs-holdout", type=float, default=0.02,
+                        help="fraction of records kept out of training for the genome-consistency probe")
+    parser.add_argument("--gcs-records", type=int, default=2_000, help="records in the GCS probe set")
+    parser.add_argument("--gcs-windows", type=int, default=8, help="windows per record in the GCS probe set")
+    parser.add_argument("--gcs-min-gap", type=int, default=300,
+                        help="minimum bp between two windows of a GCS pair; below the 300 bp window length they "
+                             "share sequence, which scores high without measuring genome consistency")
     parser.add_argument("--target-blocks", type=int, default=3, help="token targets: mean of the last K blocks")
     parser.add_argument("--projector-dim", type=int, default=1024)
     parser.add_argument("--jepa-weight", type=float, default=1.0)

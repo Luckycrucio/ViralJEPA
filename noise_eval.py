@@ -20,7 +20,7 @@ import pandas as pd
 import torch
 from sklearn.metrics import average_precision_score, roc_auc_score
 
-from finetune import f1_threshold, metrics, predict
+from finetune import f1_threshold, metrics, predict, write_logits
 from model import ViralJEPAClassifier, ViralJEPAEncoder, read_csv
 
 
@@ -30,6 +30,18 @@ def noise_sets(noise_dir):
     for path in noise_dir.glob("noise_*/seed_*/fullset_test.csv"):
         found.append((int(path.parent.parent.name.split("_")[1]), int(path.parent.name.split("_")[1]), path))
     return sorted(found)
+
+
+def truncated_sets(tests):
+    """Noisy copies whose row count is far below the rest.
+
+    `SIM/noise_5/seed_5002/fullset_test.csv` ships truncated in the published archive -- about a
+    tenth of the rows -- so every 5% mean would otherwise average four full copies with one tiny
+    one. Detected by comparing each set against the median row count rather than against a
+    hard-coded number, so a different archive is handled too."""
+    counts = {key: len(labels) for key, (_, _, labels) in tests.items()}
+    median = float(np.median(list(counts.values())))
+    return {key for key, rows in counts.items() if rows < 0.5 * median}
 
 
 def score(labels, plain, averaged, threshold_plain, threshold_rc):
@@ -45,6 +57,10 @@ def main():
     print(f"{len(models)} models x {len(sets)} noisy sets on {device}", flush=True)
     validation = read_csv(Path(args.data_path) / "fullset_validation.csv")
     tests = {(rate, seed): read_csv(path) for rate, seed, path in sets}
+    truncated = truncated_sets(tests)
+    for rate, seed in sorted(truncated):
+        print(f"WARNING noise_{rate}/seed_{seed}: {len(tests[(rate, seed)][2]):,} rows, far below the other "
+              f"copies. Scored and written, but excluded from the summary means and the ensemble.", flush=True)
     started = time.time()
 
     with ProcessPoolExecutor(args.workers) as pool:
@@ -60,11 +76,16 @@ def main():
             thresholds = f1_threshold(validation[2], validation_plain), f1_threshold(validation[2], validation_averaged)
             for rate, seed in todo:
                 ids, codes, labels = tests[(rate, seed)]
-                plain, averaged = predict(model, torch.from_numpy(codes), device)
+                plain, averaged, logit, logit_rc = predict(model, torch.from_numpy(codes), device, logits=True)
                 out_dir = out_root / model_dir.name / f"noise_{rate}_seed_{seed}"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 pd.DataFrame({"id": ids, "label": labels, "probability": plain, "probability_rc": averaged}).to_csv(
                     out_dir / "test_predictions.csv", index=False)
+                meta = {"task": "fullset_noise", "model": model_dir.name, "init": model_dir.name.split("_")[1],
+                        "seed": int(model_dir.name.split("_s")[-1]), "noise_percent": rate, "noise_seed": seed,
+                        "truncated": (rate, seed) in truncated}
+                write_logits(run, model_dir.name, f"noise_{rate}_seed_{seed}", ids, labels,
+                             (plain, averaged), (logit, logit_rc), meta)
                 future = pool.submit(score, labels, plain, averaged, *thresholds)
                 pending.append((model_dir.name, rate, seed, out_dir, future))
             print(f"{model_dir.name}: predicted {len(todo)} sets ({(time.time() - started) / 60:.1f} min)", flush=True)
@@ -72,7 +93,8 @@ def main():
         for name, rate, seed, out_dir, future in pending:
             init, model_seed = name.split("_")[1], int(name.split("_s")[-1])
             result = {"task": "fullset_noise", "model": name, "init": init, "seed": model_seed,
-                      "noise_percent": rate, "noise_seed": seed, **future.result()}
+                      "noise_percent": rate, "noise_seed": seed, "truncated": (rate, seed) in truncated,
+                      **future.result()}
             (out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"metrics done ({(time.time() - started) / 60:.1f} min)", flush=True)
     summarise(run, out_root)
@@ -83,16 +105,20 @@ def summarise(run, out_root):
     for path in sorted(out_root.glob("fullset_*/noise_*/result.json")):
         r = json.loads(path.read_text())
         rows.append({"model": r["model"], "init": r["init"], "seed": r["seed"], "noise_percent": r["noise_percent"],
-                     "noise_seed": r["noise_seed"],
+                     "noise_seed": r["noise_seed"], "truncated": bool(r.get("truncated", False)),
                      **{f"{k}": r["test"][k] for k in ("auroc", "ap", "f1", "precision", "recall", "mcc")},
                      **{f"{k}_rc": r["test_rc"][k] for k in ("auroc", "ap", "f1", "precision", "recall", "mcc")}})
     for path in sorted((run / "finetune").glob("fullset_*/result.json")):  # clean test = 0% noise
         r = json.loads(path.read_text())
-        rows.append({"model": path.parent.name, "init": r["init"], "seed": r["seed"], "noise_percent": 0, "noise_seed": 0,
+        rows.append({"model": path.parent.name, "init": r["init"], "seed": r["seed"], "noise_percent": 0,
+                     "noise_seed": 0, "truncated": False,
                      **{f"{k}": r["test"][k] for k in ("auroc", "ap", "f1", "precision", "recall", "mcc")},
                      **{f"{k}_rc": r["test_rc"][k] for k in ("auroc", "ap", "f1", "precision", "recall", "mcc")}})
     frame = pd.DataFrame(rows).sort_values(["init", "noise_percent", "seed", "noise_seed"])
     frame.to_csv(out_root / "summary.csv", index=False)
+    # summary.csv keeps every row; the means and the ensemble below use only the full-size copies.
+    dropped = sorted({(r, s) for r, s, t in zip(frame.noise_percent, frame.noise_seed, frame.truncated) if t})
+    frame = frame[~frame["truncated"]]
 
     # 3-seed ensemble per (init, noisy set): mean of the RC-averaged probabilities.
     ensemble = []
@@ -120,6 +146,12 @@ def summarise(run, out_root):
              "Ensemble: mean RC-averaged probability of the 3 seeds, mean ± std over the noisy copies.", "",
              "| init | noise | AUROC | AP | F1 | precision | recall | MCC | ensemble AUROC | ensemble AP |",
              "|---|---|---|---|---|---|---|---|---|---|"]
+    if dropped:
+        lines[3:3] = [f"**Excluded as truncated in the published archive:** "
+                      + ", ".join(f"noise_{r}/seed_{s}" for r, s in dropped)
+                      + ". Those copies hold far fewer rows than the rest, so averaging them in would weight "
+                        "one tenth-sized set equally with four full ones. They are scored and written to "
+                        "summary.csv and logits/, but left out of the means and the ensemble above.", ""]
     for (init, rate), group in frame.groupby(["init", "noise_percent"]):
         e = ensemble[(ensemble["init"] == init) & (ensemble["noise_percent"] == rate)]
         lines.append(f"| {init} | {rate}% | " + " | ".join(fmt(group[f"{k}_rc"]) for k in ("auroc", "ap", "f1", "precision", "recall", "mcc"))
